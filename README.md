@@ -1,99 +1,102 @@
-# dictate
+# pi-dictate
 
-Minimal voice dictation for pi. No floating bubbles, no menu bar app, no notifications.
+Voice dictation inside [Pi](https://pi.dev), using Deepgram streaming speech-to-text. Speak, stop, and append the transcript to the focused input—without a separate desktop app.
 
-- **Toggle:** `alt+m` (press to start, press again to stop) — works **anywhere in pi**, not just the main chat input: quiz popups, `ask_user_question`, `ctx.ui.editor()`/`input()` dialogs, selectors. The key is intercepted at the TUI input layer, before whatever component has focus.
-- **Cancel:** `alt+n` (discard the in-flight transcript; safe to press anytime, no-op when no dictation is in flight)
-- **Where text goes:** to whatever input field is focused **when you stop** (never replaces, always appends):
-  - Main chat editor or any `ctx.ui.editor()`/`input()` popup → appended directly.
-  - Opaque dialogs (quiz / ask_user_question selects) → typed in as keystrokes. Their internal focus is invisible to the extension, so **Tab into the note/Other field first** — that's where the text will land.
-  - Nothing text-capable focused → transcript is copied to the clipboard (via `pbcopy`, so macOS-only) and a notification says so. A finished dictation is never lost.
-- **Start guard:** if no input field is focused when you press `alt+m`, dictation doesn't start and a notification explains why.
-- **Live feedback:** while recording, the status row shows a red `●` plus a real-time mic-level meter (`● ▂▅▇ listening…`) — instant confirmation your mic is live. On stop it flips to a `finalizing…` spinner.
-- **Backend:** Deepgram Nova-3 streaming
-- **What's "real-time":** audio is transcribed *while you talk*; the finalized text is inserted in one shot when you stop. Stop-to-display latency is typically ~300-500ms.
+**[Installation and agent setup guide → INSTALL.md](INSTALL.md)**
 
-[![dictate demo](assets/dictate.png)](https://www.youtube.com/watch?v=gYxZt9Qe0fk)
-
-## Install
-
-```bash
-pi install git:github.com/amosblomqvist/pi-dictate
-```
-
-Or manually: copy `index.ts` to `~/.pi/agent/extensions/dictate/index.ts`.
-
-## One-time setup
-
-```bash
-brew install sox                              # provides `rec` for audio capture
-export DEEPGRAM_API_KEY=dg_xxxxxxxxxxxxxxxx   # add to ~/.zshrc or ~/.bashrc
-```
-
-Sign up at https://console.deepgram.com — $200 free credit, no card. The Nova-3 streaming rate is ~$0.0077/min (~$0.46/hr).
+This private repository is maintained from the MIT-licensed [original by amosblomqvist](https://github.com/amosblomqvist/pi-dictate). It adds configurable Deepgram settings, custom toggle shortcuts, and model/version information. See [LICENSE](LICENSE).
 
 ## Usage
 
-1. Focus any pi input field — the main chat input, a quiz note field, an `ask_user_question` answer box.
-2. Press `alt+m`. The status row shows a red `●` with a live mic-level meter: `● ▁▂▃▅ listening…`. The bars move with your voice — if they stay flat, no audio is reaching the extension.
-3. Talk.
-4. Press `alt+m` again. The meter is replaced by a braille spinner (`⠋ finalizing…`), then the text appears in the focused input.
+1. Focus the Pi chat editor or a text input in a dialog.
+2. Tap **Alt+M** to start recording; the status row shows a microphone-level meter.
+3. Tap the same key to stop. The finalized transcript is appended to the input focused at completion.
+4. **Alt+N** cancels recording and discards the transcript.
 
-Focus is resolved fresh at stop time, so if a dialog opened (or focus moved) while you were talking, the text goes to whatever is focused at that moment.
+| Command | Purpose |
+| --- | --- |
+| `/dictate-settings` | Edit Deepgram settings and local shortcut preferences |
+| `/dictate-info` | Show active/pending shortcut, requested model, and latest served model/version |
+| `/reload` | Load extension changes and apply a saved shortcut |
 
-Run `/reload` in pi after first install (or after editing `index.ts`) to pick up changes.
+Audio is sent to Deepgram while recording. This is **transcription, not translation**. Interim results are not inserted as live text. In opaque dialogs, focus the actual text field first; the extension cannot inspect their internal selection state.
 
-## How it works
+## Change the toggle shortcut
 
-- The extension spawns `rec` (sox) capturing 16kHz mono 16-bit PCM to stdout.
-- It opens a Deepgram WebSocket and pipes the PCM stream in.
-- Deepgram returns "final" results (per-utterance, stable) as you talk. Interim/partial results are disabled — the editor never shows revisable text.
-- While recording, each audio chunk's RMS loudness is mapped to a bar glyph and shifted through a 6-cell ring every 60ms — the live level meter in the status row.
-- On stop, the extension sends `{"type": "CloseStream"}`, waits for the server to flush, and concatenates all finals. (If Deepgram never closes the socket, a 3s timeout forces finalization.)
-- **Focus-aware delivery:** the extension captures pi's `TUI` instance once (via an invisible zero-height widget) and installs a `tui.addInputListener` handler — listeners run *before* the focused component, which is why `alt+m` works inside dialogs (extension shortcuts are otherwise only matched by the main editor). Kitty-protocol key **release/repeat** events are filtered out, so one physical press toggles exactly once. On stop it inspects `tui.focusedComponent`: editor-like components (anything with `getText`/`setText`, including popups' inner `.editor`) get a direct append; opaque components get the text as synthetic keystrokes routed by their own focus logic.
+Open `/dictate-settings` → **Local preferences** → **Toggle shortcut** → **Record shortcut**.
 
-## Customizing
+- Press your preferred chord, release it, then press it again to test. Testing does not activate the microphone.
+- Known conflicts with Pi's effective bindings and Cancel aliases are rejected, along with unsafe or ambiguous input.
+- Choose **Save**, then `/reload`. Until reload, the old shortcut still starts and stops recording.
 
-All knobs are at the top of `index.ts`:
+Alt+M/R/S/T presets are conveniences, not the only available choices. Custom combinations depend on what the terminal sends and Pi can recognize. Other extensions, Windows/desktop, terminal, and tmux conflicts **cannot be certified**. Repeat the test after changing terminal configuration; tap rather than hold because legacy autorepeat may be indistinguishable from another press.
 
-- **Hotkey:** change the `Key.alt("m")` / `Key.alt("n")` references near the bottom (the input listener `onGlobalInput` and the fallback `pi.registerShortcut` calls).
-- **Model:** edit `DG_URL` — swap `model=nova-3` for `nova-2`, `enhanced`, etc.
-- **Endpointing (how long a silence ends an utterance):** `endpointing=300` in the URL. Lower = faster finals, more fragmentation. Higher = slower finals, more coherent chunks.
-- **Smart formatting / punctuation:** toggle `smart_format` and `punctuate` in the URL.
-- **Level meter:** `METER_CELLS` (width in bars), `METER_TICK_MS` (update rate), `METER_FLOOR_DB` / `METER_CEILING_DB` (loudness range mapped to empty/full bars).
+Pi treats some legacy Alt+N input as Alt+Down. Cancel therefore takes priority only during dictation/confirmation; idle input passes to Pi. If safe raw input or native binding checks are unavailable, dictation stays disabled with an explanation. Settings and info remain available for recovery.
 
-## Why `alt+m` / `alt+n` (and tmux)
+## Deepgram settings
 
-The defaults are `alt`-based rather than `ctrl+shift`-based because **`ctrl+shift+<letter>` is not representable as a legacy terminal byte** — adding Shift to `Ctrl+M` doesn't change the byte, so `Ctrl+Shift+M` is indistinguishable from `Ctrl+M` (i.e. `\r` = Enter). That means inside **tmux** (which doesn't pass through the Kitty keyboard protocol, and only forwards modified keys when `extended-keys` is on — it's off by default), `ctrl+shift+m` would collapse to **Enter and submit your prompt**, and `ctrl+shift+n` would collapse to `Ctrl+N`.
+Settings use grouped menus, selectors, and editable lists. Changes remain a draft until **Save**; **Discard** leaves saved preferences unchanged. API changes apply to the next recording without reload. Settings cannot be changed during recording or callback confirmation.
 
-`alt+<letter>` is safe because it has a distinct legacy byte (`Alt+M` → `ESC m`), which tmux forwards even without `extended-keys`. pi-tui matches this legacy form, so the binding works:
+First-run settings explicitly select **Nova-3**, **linear16**, **16,000 Hz**, and **one channel**. Other request parameters are omitted so Deepgram's defaults apply: English, latest model revision, punctuation/smart formatting off, and 10 ms endpointing. Endpointing segments speech; it does not stop the microphone.
 
-- inside tmux with default settings (the legacy `ESC m` form),
-- inside tmux with `extended-keys on` + `extended-keys-format csi-u` (CSI-u form),
-- and outside tmux with Kitty protocol / modifyOtherKeys active.
+The **Previous dictation preset** restores smart formatting, punctuation, and 300 ms endpointing. The **Provider defaults preset** returns to initial settings. Both clear optional API overrides/lists/callbacks but preserve the local shortcut, and require explicit Save.
 
-On macOS, your terminal must treat Option as Alt/Meta (pi already requires this for its own `alt+enter` follow-up and `alt+up` dequeue bindings). Ghostty does this by default; in iTerm2 set Profile → Keys → Left/Right Option key → `Esc+`.
+| Section | Request settings |
+| --- | --- |
+| Model & language | `model`, `language`, `version` |
+| Terminology & search | `keyterm`, `keywords`, `replace`, `search` |
+| Formatting | `smart_format`, `punctuate`, `numerals`, `dictation`, `profanity_filter`, `filler_words`, `measurements` |
+| Privacy | `redact`, `mip_opt_out` |
+| Segmentation & events | `no_delay`, `endpointing`, `interim_results`, `utterance_end_ms`, `vad_events` |
+| Speaker & entity metadata | `diarize`, `diarize_model`, `detect_entities` |
+| Audio | `encoding`, `sample_rate`, `channels`, `multichannel` |
+| Tracking & callbacks | `tag`, `extra`, `callback`, `callback_method` |
 
-If you prefer the original `ctrl+shift+m` / `ctrl+shift+n` bindings and run inside tmux, add this to `~/.tmux.conf` (tmux 3.5+) so tmux forwards modified keys in CSI-u form, then edit the `registerShortcut` calls at the bottom of `index.ts`:
+These are 29 streaming-schema properties plus three documented feature-guide options; the schema alone is not exhaustive. Model/language dependencies are validated before saving.
 
+- **Keyterms:** Nova-3 plain terms or phrases, one list entry each. No weights or comma-separated lists. Deepgram enforces a total **500-token** budget; there is no local tokenizer. Legacy `keywords` apply to older models. Search is limited to 50 terms.
+- **Metadata:** `/dictate-info` shows safe counts, not speaker labels, entity values, search highlights, or partial transcripts in the editor. Multichannel finals remain arrival-ordered and unlabeled. Whitespace is normalized, including spoken paragraph/newline commands.
+- **Audio:** raw linear16, linear32 float, A-law, and mu-law are supported with matching SoX capture settings. Other codecs and account-only custom models are shown as unavailable rather than sent with incorrect parameters.
+- **Callbacks:** each recording requires separate TUI consent showing the destination. Inspecting or saving a URL does not approve delivery. Callback mode may divert results away from the local editor. Non-POST methods are listed by the schema but are not live-certified.
+
+## Preferences and privacy
+
+Preferences are stored outside the repository in Pi's agent directory: normally `~/.pi/agent/pi-dictate.json`, or the directory selected by `PI_CODING_AGENT_DIR`. The shortcut is separate from API parameters and is never sent to Deepgram.
+
+Saves use private file permissions, atomic replacement, and stale-content checks. Reopen settings if another instance changed them. Invalid files are not silently replaced; repair or move them aside after preserving a backup. Symlink configs are rejected. A stale `.lock` should only be removed after verifying that no instance is saving. External editors can still race with advisory locks.
+
+**Never put API keys in preferences, repository files, URLs, tags, or shell startup files.** The extension reads `DEEPGRAM_API_KEY` from Pi's process environment. It does not log transcript content, terminology lists, authenticated URLs, or raw provider error bodies. Redaction is not a guarantee that all sensitive information will be removed. Review [Deepgram pricing](https://deepgram.com/pricing/) and data policies before sending audio.
+
+## API and version reference
+
+| Component | Current integration |
+| --- | --- |
+| Extension | `0.2.0` (`package.json`) |
+| Deepgram API | Native WebSocket `wss://api.deepgram.com/v1/listen` |
+| Deepgram SDK | **None**; no SDK dependency/version |
+| Model | Nova-3 initially; selectable public models and variants |
+| Model revision | Provider `latest` initially; actual returned revision/UUID shown by `/dictate-info` after a response |
+| Compatibility evidence | Node 22.22.1; development Pi APIs pinned to 0.84.3; installed Pi 0.85.1 loader checks |
+
+API version, model revision, extension version, and SDK version are distinct. Served model metadata is session-local and reset for each recording. No Flux, prerecorded, or voice-agent APIs are used.
+
+Official references for humans and coding agents:
+
+- [Streaming API: requests, defaults, and response schemas](https://developers.deepgram.com/reference/speech-to-text/listen-streaming)
+- [Models and languages](https://developers.deepgram.com/docs/models-languages-overview) · [Model versions](https://developers.deepgram.com/docs/version) · [Changelog](https://deepgram.com/changelog/)
+- [Keyterm prompting](https://developers.deepgram.com/docs/keyterm) · [Smart formatting](https://developers.deepgram.com/docs/smart-format) · [Endpointing](https://developers.deepgram.com/docs/endpointing)
+- [Filler words](https://developers.deepgram.com/docs/filler-words) · [Measurements](https://developers.deepgram.com/docs/measurements) · [Redaction](https://developers.deepgram.com/docs/redaction) · [Entity types](https://developers.deepgram.com/docs/supported-entity-types)
+- [Agent-readable documentation index](https://developers.deepgram.com/llms.txt); append `.md` to individual documentation URLs.
+
+## Development
+
+```sh
+npm ci --ignore-scripts
+npm run check
+npm test
+git diff --check
 ```
-set -g extended-keys on
-set -g extended-keys-format csi-u
-```
 
-See https://pi.dev/docs/latest/tmux for the full pi-on-tmux keyboard guide.
+Tests use Node's test runner with experimental module mocking; recorder and WebSocket boundaries are mocked. The current implementation passed 15 offline tests and independent review. Physical keyboard, microphone, WSL audio, live provider, and callback behavior still require manual verification. Do not start billable recording or callback tests without explicit permission.
 
-## Troubleshooting
-
-- **"DEEPGRAM_API_KEY not set"** — env var isn't visible to pi. Restart your terminal after editing your shell rc file, or run `export DEEPGRAM_API_KEY=...` in the same shell that launches pi.
-- **"Failed to spawn 'rec'" / "rec error"** — `brew install sox` and verify with `which rec`.
-- **No mic input** — first check the level meter: if the bars stay flat while you talk, no audio is reaching sox. macOS may need to grant your terminal app microphone access. System Settings → Privacy & Security → Microphone → enable your terminal (Terminal.app, iTerm, Ghostty, etc.).
-- **Nothing happens after stop** — check console output (errors are surfaced as pi notifications). Most common cause: WebSocket couldn't reach Deepgram (firewall, bad key). If you saw "no input field is focused", the transcript was copied to the clipboard — paste with ⌘V.
-- **Dictated text vanished into a quiz/ask dialog** — the dialog's option list (not its text field) had focus. Tab into the note/Other field before toggling dictation.
-- **`alt+m` inserts `µ` instead of toggling** (macOS) — your terminal isn't treating Option as Alt. In iTerm2: Profile → Keys → Left/Right Option key → `Esc+`. (Ghostty/Kitty/WezTerm do this by default.)
-- **Shortcuts don't work inside tmux** — if you rebound to `ctrl+shift+m`/`ctrl+shift+n`, those collapse to Enter / `Ctrl+N` unless tmux forwards modified keys; see the tmux section above. The default `alt+m`/`alt+n` bindings do not have this problem.
-- **Need lifecycle logs?** Run pi with `DICTATE_DEBUG=1` — the extension appends timestamped events (key hits, toggles, WebSocket open/error/close with their session generation) to `/tmp/dictate-debug.log`.
-
-## Notes
-
-This is a personal tool I built for my own workflow. I publish it in case it's useful to others. It's MIT-licensed, so fork it freely. Issues and PRs are welcome, but I only maintain what I personally use. So I won't merge anything I don't run myself.
+The legacy clipboard fallback uses macOS-only `pbcopy` and is **unsupported on Linux/WSL**. Keep an input focused; do not assume a no-focus transcript was saved. For setup checks and troubleshooting, see [INSTALL.md](INSTALL.md#troubleshooting).

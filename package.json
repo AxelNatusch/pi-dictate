@@ -1,20 +1,21 @@
 {
   "name": "pi-extension-dictate",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "Minimal voice dictation for pi (Deepgram Nova-3 streaming)",
+  "description": "Configurable Deepgram v1 streaming voice dictation for pi",
   "license": "MIT",
   "keywords": ["pi-package"],
   "pi": {
     "extensions": ["./index.ts"]
   },
   "scripts": {
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "test": "tsc --noEmit false --outDir .test-build && node --experimental-test-module-mocks --test .test-build/settings.test.js"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "0.80.10",
-    "@earendil-works/pi-tui": "0.80.10",
+    "@earendil-works/pi-coding-agent": "0.84.3",
+    "@earendil-works/pi-tui": "0.84.3",
     "@types/node": "^24.0.0",
     "typescript": "^5.5.0"
   }

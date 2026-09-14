@@ -1,10 +1,10 @@
 /**
  * dictate — minimal voice dictation for pi.
  *
- * Press alt+m to start, press it again to stop.
+ * Press the configured toggle shortcut (default alt+m) to start/stop.
  * Press alt+n to cancel and discard the in-flight transcript.
  *
- * Focus-aware: alt+m/alt+n are intercepted at the TUI input layer (before any
+ * Focus-aware: toggle/cancel keys are intercepted at the TUI input layer (before any
  * focused component), so dictation works inside ANY dialog — quiz popups,
  * ask_user_question, ctx.ui.editor()/input() — not just the main chat editor.
  *
@@ -21,7 +21,7 @@
  * clipboard and a notification says so — a finished dictation is never lost.
  *
  * Requires:
- *   - sox installed (`brew install sox` — provides the `rec` command)
+ *   - SoX installed (provides the `rec` command)
  *   - DEEPGRAM_API_KEY environment variable set
  *
  * Streaming model: audio is sent to Deepgram while you talk; the server
@@ -31,7 +31,12 @@
  * and the editor never shows revisable text.
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { join } from "node:path";
+import { audioMeter, buildListenUrl, defaults, DEFAULT_TOGGLE_SHORTCUT, EXTENSION_VERSION, loadSettings, recorderArgs, safeText, shortcutInfo, type Settings, type Snapshot } from "./settings.js";
+import { confirmCallback, settingsDialog } from "./settings-ui.js";
+import { ambiguousShortcutInput, checkShortcut, refreshKeybindings, withKeybindings } from "./shortcuts.js";
+import { infoText, observeResponse, recordingInfo, type RecordingInfo } from "./results.js";
 import { Key, matchesKey, isKeyRelease, isKeyRepeat } from "@earendil-works/pi-tui";
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import type { Readable } from "node:stream";
@@ -48,32 +53,13 @@ const dbg = (msg: string) => {
   } catch {}
 };
 
-// Deepgram streaming endpoint. Tuning notes:
-//   model=nova-3        — flagship, sub-300ms latency, best accuracy
-//   encoding=linear16   — raw 16-bit PCM (what sox/rec gives us with -e signed-integer -b 16)
-//   sample_rate=16000   — 16kHz mono is the standard low-bandwidth STT format
-//   interim_results=false — we only want finals, never partials
-//   smart_format=true   — formats numbers, dates, currencies nicely
-//   punctuate=true      — adds commas/periods/question marks
-//   endpointing=300     — 300ms of silence ends an utterance (faster finals)
-const DG_URL =
-  "wss://api.deepgram.com/v1/listen" +
-  "?model=nova-3" +
-  "&encoding=linear16" +
-  "&sample_rate=16000" +
-  "&channels=1" +
-  "&interim_results=false" +
-  "&smart_format=true" +
-  "&punctuate=true" +
-  "&endpointing=300";
-
 type State = "idle" | "recording" | "stopping";
 
 // ── Focus-aware delivery ──────────────────────────────────────────────────
 // The TUI handle is captured once via a zero-height widget factory (the only
 // extension-API surface that exposes it). With it we can:
 //   1. Listen to ALL terminal input via tui.addInputListener — listeners run
-//      before the focused component, so alt+m works even while a custom
+//      before the focused component, so the toggle key works even while a custom
 //      dialog has stolen focus from the main editor (extension shortcuts are
 //      otherwise only matched by the main editor component).
 //   2. Inspect tui.focusedComponent to decide where the transcript goes.
@@ -107,18 +93,6 @@ const PEAK_BLOCKS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 const METER_FLOOR_DB = -50;
 const METER_CEILING_DB = -10;
 
-/** Compute normalized RMS (0..1) over a buffer of signed 16-bit little-endian PCM samples. */
-function rmsFromPcm16(buf: Buffer): number {
-  const sampleCount = Math.floor(buf.length / 2);
-  if (sampleCount === 0) return 0;
-  let sumSquares = 0;
-  for (let i = 0; i < sampleCount * 2; i += 2) {
-    const s = buf.readInt16LE(i);
-    sumSquares += s * s;
-  }
-  return Math.sqrt(sumSquares / sampleCount) / 32768;
-}
-
 /** Map a normalized RMS value to one of PEAK_BLOCKS by converting to dB and clamping into the visible range. */
 function rmsToBlock(rms: number): string {
   if (rms <= 0) return PEAK_BLOCKS[0]!;
@@ -130,6 +104,19 @@ function rmsToBlock(rms: number): string {
 
 export default function (pi: ExtensionAPI) {
   let state: State = "idle";
+  const configPath = join(getAgentDir(), "pi-dictate.json");
+  let preferences: Snapshot = { settings: defaults(), toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, raw: null };
+  try { preferences = loadSettings(configPath); }
+  catch { /* session_start reports config errors; editing/recording still fail closed. */ }
+  // Freeze the raw-input key until /reload, including during an existing recording.
+  const activeShortcut = preferences.toggleShortcut;
+  let shortcutEnabled = false;
+  let initialized = false;
+  let settingsOpen = false;
+  const settingsAbort = new AbortController();
+  let preparing = false;
+  let alive = true;
+  let latestInfo: RecordingInfo | undefined;
   let rec: ChildProcessByStdio<null, Readable, Readable> | null = null;
   let ws: WebSocket | null = null;
   let finals: string[] = [];
@@ -271,7 +258,7 @@ export default function (pi: ExtensionAPI) {
   const cleanup = () => {
     generation++; // invalidate the dying session's event handlers
     dbg(`cleanup → gen ${generation}`);
-    flush();
+    try { flush(); } catch { activeCtx?.ui.notify("Transcript delivery failed", "error"); }
     stopSpinner();
     stopMeter();
     if (stopTimeout) {
@@ -300,13 +287,16 @@ export default function (pi: ExtensionAPI) {
     cancelled = false;
   };
 
-  const startDictation = (ctx: ExtensionContext) => {
+  const startDictation = (ctx: ExtensionContext, settings: Settings, url: string) => {
     const apiKey = process.env.DEEPGRAM_API_KEY;
     if (!apiKey) {
       ctx.ui.notify("DEEPGRAM_API_KEY not set in environment", "error");
       return;
     }
 
+    latestInfo = recordingInfo(settings);
+    const thisInfo = latestInfo;
+    const measureAudio = audioMeter(settings.encoding!);
     activeCtx = ctx;
     finals = [];
     flushed = false;
@@ -316,36 +306,21 @@ export default function (pi: ExtensionAPI) {
     dbg(`start (gen ${myGeneration})`);
     startMeter();
 
-    // Spawn sox `rec` to capture 16kHz / 16-bit / mono PCM to stdout.
+    // Query and recorder are built from the same validated, per-recording snapshot.
     let proc: ChildProcessByStdio<null, Readable, Readable>;
     try {
-      proc = spawn(
-        "rec",
-        [
-          "-q", // quiet
-          // Shrink sox's IO buffer so stdout flushes ~every 16ms instead of
-          // the default ~256ms. 512 bytes = 256 samples = 16ms at 16kHz/16-bit
-          // mono. This is the dominant source of meter latency.
-          "--buffer", "512",
-          "-r", "16000",
-          "-c", "1",
-          "-b", "16",
-          "-e", "signed-integer",
-          "-t", "raw",
-          "-", // stdout
-        ],
-        { stdio: ["ignore", "pipe", "pipe"] },
-      );
-    } catch (e: any) {
-      ctx.ui.notify(`Failed to spawn 'rec'. Install sox: brew install sox`, "error");
+      proc = spawn("rec", recorderArgs(settings), { stdio: ["ignore", "pipe", "pipe"] });
+    } catch {
+      ctx.ui.notify("Failed to spawn rec; install SoX using your OS package manager", "error");
       cleanup();
       return;
     }
     rec = proc;
+    proc.stderr.resume(); // Drain diagnostics without logging potentially sensitive device output.
 
-    proc.on("error", (err) => {
+    proc.on("error", () => {
       if (myGeneration !== generation) return;
-      ctx.ui.notify(`rec error: ${err.message} (install sox: brew install sox)`, "error");
+      ctx.ui.notify("rec error; verify SoX installation and audio device support", "error");
       cleanup();
     });
 
@@ -353,7 +328,7 @@ export default function (pi: ExtensionAPI) {
       if (myGeneration !== generation) return; // stale recorder — a newer/ended session owns state
       // Natural exit on SIGTERM during stopDictation is fine. Anything else
       // mid-recording is a problem.
-      if (state === "recording" && code !== null && code !== 0) {
+      if (state === "recording") {
         if (activeCtx) {
           activeCtx.ui.notify(`rec exited unexpectedly (code ${code})`, "warning");
         }
@@ -364,9 +339,9 @@ export default function (pi: ExtensionAPI) {
     // Open Deepgram WebSocket. Auth via subprotocol (portable across Node native
     // WebSocket and browsers): `new WebSocket(url, ["token", API_KEY])`.
     try {
-      ws = new WebSocket(DG_URL, ["token", apiKey]);
+      ws = new WebSocket(url, ["token", apiKey]);
     } catch (e: any) {
-      ctx.ui.notify(`Deepgram WS failed: ${e.message}`, "error");
+      ctx.ui.notify("Deepgram WebSocket failed to initialize", "error");
       cleanup();
       return;
     }
@@ -381,9 +356,10 @@ export default function (pi: ExtensionAPI) {
       rec.stdout.on("data", (chunk: Buffer) => {
         // Track loudness for the meter (just the latest chunk's RMS — the meter
         // tick samples this), then forward to Deepgram.
-        currentLevel = rmsFromPcm16(chunk);
+        if (myGeneration !== generation || state !== "recording") return;
+        currentLevel = measureAudio(chunk);
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(chunk);
+          try { ws.send(chunk); } catch { cleanup(); }
         }
       });
     });
@@ -392,12 +368,14 @@ export default function (pi: ExtensionAPI) {
       if (myGeneration !== generation) return;
       try {
         const msg = JSON.parse(ev.data as string);
-        if (msg.type === "Results" && msg.is_final) {
-          const t = msg.channel?.alternatives?.[0]?.transcript;
-          if (t) finals.push(t);
+        if (msg.type === "Error") {
+          // Never echo provider messages: they may contain terms, URLs or credentials.
+          ctx.ui.notify("Deepgram rejected the stream. Check model/version access and settings; keyterms have a 500-provider-token total limit.", "error");
+          cleanup();
+          return;
         }
-        // We could also handle msg.type === "Metadata" (sent after CloseStream
-        // finishes draining), but ws.close handles the same flush path.
+        const transcript = observeResponse(thisInfo, msg);
+        if (transcript) finals.push(transcript);
       } catch {
         // ignore non-JSON frames
       }
@@ -419,6 +397,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       dbg(`ws close (gen ${myGeneration}, code ${ev.code})`);
+      if (ev.code !== 1000) ctx.ui.notify(`Deepgram stream closed (code ${ev.code}). Check settings/access; keyterm budget is 500 provider tokens.`, "warning");
       // Server-initiated close (or our own close in cleanup): finalize.
       if (state === "recording" || state === "stopping") {
         cleanup();
@@ -459,6 +438,7 @@ export default function (pi: ExtensionAPI) {
 
   /** Cancel dictation: discard any collected transcript and tear everything down immediately. */
   const cancelDictation = () => {
+    if (preparing) generation++; // Invalidate a pending callback approval.
     if (state !== "recording" && state !== "stopping") return;
     cancelled = true;
     finals = [];
@@ -467,24 +447,85 @@ export default function (pi: ExtensionAPI) {
   };
 
   /** Toggle dictation, gated on there being somewhere for the text to go. */
-  const toggleDictation = (ctx: ExtensionContext) => {
+  const toggleDictation = async (ctx: ExtensionContext) => {
     lastCtx = ctx;
-    if (state === "idle") {
-      if (tuiHandle && !resolveTarget()) {
-        ctx.ui.notify("No input field is focused — dictation not started", "warning");
+    if (settingsOpen || preparing) {
+      ctx.ui.notify("Close dictation settings/confirmation before starting dictation", "warning");
+      return;
+    }
+    if (!shortcutEnabled) return;
+    if (state === "recording") { stopDictation(); return; }
+    if (state !== "idle" || !alive) return;
+    if (tuiHandle && !resolveTarget()) {
+      ctx.ui.notify("No input field is focused — dictation not started", "warning");
+      return;
+    }
+    preparing = true;
+    const before = generation;
+    try {
+      const snapshot = loadSettings(configPath);
+      if (!process.env.DEEPGRAM_API_KEY) {
+        ctx.ui.notify("DEEPGRAM_API_KEY not set in environment", "error");
         return;
       }
-      startDictation(ctx);
-    } else if (state === "recording") {
-      stopDictation();
-    }
-    // Ignore presses during the "stopping" state — Deepgram is finalizing.
+      if (snapshot.settings.callback && ctx.mode !== "tui") {
+        ctx.ui.notify("Callback requires bounded TUI human confirmation", "error");
+        return;
+      }
+      const approved = await confirmCallback(ctx, snapshot.settings);
+      if (!approved || !alive || before !== generation) return;
+      if (loadSettings(configPath).raw !== snapshot.raw) {
+        ctx.ui.notify("Settings changed during confirmation; start again to review current preferences", "warning");
+        return;
+      }
+      preferences = snapshot;
+      startDictation(ctx, snapshot.settings, buildListenUrl(snapshot.settings, approved));
+    } catch (e) {
+      ctx.ui.notify(e instanceof Error ? safeText(e.message) : "Dictation settings could not be loaded", "error");
+    } finally { preparing = false; }
   };
 
-  // Global input listener: catches alt+m/alt+n before ANY focused component,
+  pi.registerCommand("dictate-settings", {
+    description: "Configure dictation: API next recording, toggle shortcut after /reload",
+    handler: async (_args, ctx) => {
+      if (ctx.mode !== "tui") { ctx.ui.notify("/dictate-settings requires TUI mode", "error"); return; }
+      if (state !== "idle" || settingsOpen || preparing) {
+        ctx.ui.notify("Stop/cancel dictation and close existing settings first", "warning"); return;
+      }
+      settingsOpen = true;
+      try {
+        const snapshot = loadSettings(configPath);
+        preferences = snapshot;
+        const saved = await settingsDialog(ctx, configPath, snapshot, () => alive, shortcutEnabled ? activeShortcut : undefined, settingsAbort.signal);
+        if (alive) {
+          preferences = saved;
+          if (saved.raw !== snapshot.raw) ctx.ui.notify(`Settings saved. ${shortcutInfo(shortcutEnabled ? activeShortcut : undefined, saved.toggleShortcut)}`, "info");
+        }
+      } catch (e) {
+        ctx.ui.notify(e instanceof Error ? safeText(e.message) : "Settings failed; active settings unchanged", "error");
+      } finally { settingsOpen = false; }
+    },
+  });
+  pi.registerCommand("dictate-info", {
+    description: "Show requested/served Deepgram model and safe recording metadata",
+    handler: async (_args, ctx) => {
+      try { preferences = loadSettings(configPath); }
+      catch { ctx.ui.notify("Cannot load saved settings; showing last active preferences", "warning"); }
+      ctx.ui.notify([
+        `pi-dictate ${EXTENSION_VERSION}; API v1 /listen; Node native WebSocket; no Deepgram SDK.`,
+        shortcutInfo(shortcutEnabled ? activeShortcut : undefined, preferences.toggleShortcut),
+        `Next recording: model ${safeText(preferences.settings.model ?? "provider default (omitted)")}; version ${safeText(preferences.settings.version ?? "provider default (latest)")}.`,
+        `State: ${state}.`, infoText(latestInfo),
+      ].join("\n"), "info");
+    },
+  });
+
+  // Global input listener: catches toggle/cancel before ANY focused component,
   // which is what makes dictation work inside dialogs. Registered once the
   // TUI handle is captured (see session_start below).
   const onGlobalInput = (data: string) => {
+    // Settings owns input, including the current toggle being recorded/tested.
+    if (settingsOpen || !shortcutEnabled || ambiguousShortcutInput(data)) return undefined;
     // Kitty flag-2 terminals send press + REPEAT + RELEASE events, and input
     // listeners run BEFORE the TUI's release filter (that filter only guards
     // dispatch to the focused component). matchesKey also ignores the Kitty
@@ -493,13 +534,16 @@ export default function (pi: ExtensionAPI) {
     // the WebSocket mid-handshake — which then surfaces as
     // "Deepgram WebSocket error" (and its stale error event can kill the NEXT
     // session). Filter to press events only.
-    if (isKeyRelease(data) || isKeyRepeat(data)) return undefined;
-    if (matchesKey(data, Key.alt("m"))) {
-      dbg(`alt+m (data=${JSON.stringify(data)}) state=${state}`);
-      if (lastCtx) toggleDictation(lastCtx);
+    const toggle = matchesKey(data, activeShortcut), cancel = (state !== "idle" || preparing) && matchesKey(data, Key.alt("n"));
+    if (!toggle && !cancel) return undefined;
+    // Consume owned repeats too, without firing dictation.
+    if (isKeyRelease(data) || isKeyRepeat(data)) return { consume: true };
+    if (toggle) {
+      dbg(`${activeShortcut} (data=${JSON.stringify(data)}) state=${state}`);
+      if (lastCtx) void toggleDictation(lastCtx);
       return { consume: true };
     }
-    if (matchesKey(data, Key.alt("n"))) {
+    if (cancel) {
       dbg(`alt+n (data=${JSON.stringify(data)}) state=${state}`);
       cancelDictation();
       return { consume: true };
@@ -507,42 +551,44 @@ export default function (pi: ExtensionAPI) {
     return undefined;
   };
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
+    if (initialized) return;
+    initialized = true;
     lastCtx = ctx;
-    if (ctx.mode !== "tui" || tuiHandle) return;
-    // Capture the TUI handle via an invisible zero-height widget. The
-    // listener function reference is stable, so even if the factory re-runs
-    // the TUI's listener Set de-dupes it.
-    ctx.ui.setWidget("dictate-tui-handle", (tui: any) => {
-      tuiHandle = tui;
-      removeInputListener = tui.addInputListener(onGlobalInput);
-      return { render: () => [], invalidate: () => {} };
-    });
-  });
-
-  // Shortcut registrations kept as a fallback for contexts where the TUI
-  // handle was never captured (non-TUI modes, older pi): they only fire when
-  // the main editor is focused, but that's precisely the legacy path. When
-  // the listener IS installed it consumes the key first, so no double-fire.
-  pi.registerShortcut(Key.alt("m"), {
-    description: "Toggle voice dictation (Deepgram)",
-    handler: async (ctx) => {
-      toggleDictation(ctx);
-    },
-  });
-
-  // Dedicated cancel binding. Dictation-only — a no-op when no dictation is
-  // in flight, so it's safe to hammer without affecting anything else.
-  pi.registerShortcut(Key.alt("n"), {
-    description: "Cancel voice dictation (discard transcript)",
-    handler: async () => {
-      cancelDictation();
-    },
+    alive = true;
+    if (ctx.mode !== "tui") return; // No effective manager: no potentially hijacking fallback registration.
+    try {
+      preferences = loadSettings(configPath);
+      await withKeybindings(ctx, kb => {
+        // Pi 0.84.3/0.85.1 refresh their manager later on /reload.
+        // Refresh here (read-only) before enabling raw shortcut handling.
+        refreshKeybindings(kb, getAgentDir());
+        checkShortcut(activeShortcut, kb);
+        ctx.ui.setWidget("dictate-tui-handle", (tui: any) => {
+          tuiHandle = tui;
+          removeInputListener ??= tui.addInputListener(onGlobalInput);
+          return { render: () => [], invalidate: () => {} };
+        });
+        if (!removeInputListener) throw new Error("No raw input listener: cannot safely filter ambiguous shortcut events");
+      });
+      if (!alive) return;
+      shortcutEnabled = true;
+      // No registerShortcut fallback: Pi consumes it before native actions even
+      // if its handler does nothing, bypassing our raw-event ambiguity guard.
+    } catch (e) {
+      ctx.ui.notify(`Dictation shortcuts disabled: ${e instanceof Error ? e.message : "Cannot validate effective keybindings"}. Repair in /dictate-settings (or the invalid file), Save, then /reload.`, "warning");
+      return;
+    }
   });
 
   pi.on("session_shutdown", () => {
+    alive = false;
+    shortcutEnabled = false;
+    settingsAbort.abort();
+    generation++;
     if (state !== "idle") cleanup();
     removeInputListener?.();
     removeInputListener = null;
+    tuiHandle = null;
   });
 }
